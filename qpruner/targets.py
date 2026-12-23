@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Mapping
 
 import torch
 
-from tidal.model_support import (
-    DEFAULT_TIDAL_TARGET_ROLES,
+from qpruner.model_support import (
+    DEFAULT_TARGET_ROLES,
     LinearModuleInfo,
     ModuleRole,
     build_linear_role_filter,
@@ -23,7 +23,7 @@ from tidal.model_support import (
 )
 
 __all__ = [
-    "DEFAULT_TIDAL_TARGET_ROLES",
+    "DEFAULT_TARGET_ROLES",
     "LinearModuleInfo",
     "ModuleRole",
     "build_linear_role_filter",
@@ -48,10 +48,12 @@ def load_pruner_target_names(path: str | Path) -> list[str]:
             try:
                 from safetensors.torch import load_file
             except ImportError as exc:  # pragma: no cover - optional dependency path
-                raise ImportError("loading .safetensors pruner targets requires safetensors") from exc
+                raise ImportError(
+                    "loading .safetensors pruner targets requires safetensors"
+                ) from exc
             loaded = load_file(str(target_path), device="cpu")
         else:
-            loaded = torch.load(target_path, map_location="cpu")
+            loaded = torch.load(target_path, map_location="cpu", weights_only=True)
         return _names_from_loaded_object(loaded)
 
     if suffix == ".json":
@@ -86,12 +88,12 @@ def load_pruner_target_names(path: str | Path) -> list[str]:
 def _names_from_loaded_object(value: object) -> list[str]:
     if isinstance(value, Mapping):
         if "state_dict" in value and isinstance(value["state_dict"], Mapping):
-            return [str(name) for name in value["state_dict"].keys()]
+            return [str(name) for name in value["state_dict"]]
         if "model" in value and isinstance(value["model"], Mapping):
-            return [str(name) for name in value["model"].keys()]
+            return [str(name) for name in value["model"]]
         if "names" in value and isinstance(value["names"], list):
             return [str(name) for name in value["names"]]
-        return [str(name) for name in value.keys()]
+        return [str(name) for name in value]
     if isinstance(value, list | tuple):
         names: list[str] = []
         for item in value:

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qpruner"
+version = "0.1.0"
+description = "Mutual information and Bayesian search for mixed-precision quantization of pruned language models"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "torch>=2.1"]
+
+[project.optional-dependencies]
+hf = ["transformers>=4.40", "safetensors>=0.4"]
+test = ["pytest>=8"]
+
+[project.scripts]
+qpruner = "qpruner.cli:main"
+
+[project.urls]
+Source = "https://github.com/changhaizhou98/QPruner"
+
+[tool.setuptools]
+packages = ["qpruner"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100

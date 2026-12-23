@@ -1,17 +1,19 @@
 import torch
 
-from tidal.methods.qpruner.grouped import (
-    grouped_same_input_scaled_code_bmm,
-    grouped_same_input_scaled_code_fused_2d,
+from qpruner.grouped import (
     grouped_qpruner_cache_summary,
     grouped_same_input_scaled_code,
+    grouped_same_input_scaled_code_bmm,
+    grouped_same_input_scaled_code_fused_2d,
     grouped_scaled_code_bmm,
     sequential_scaled_code_group,
 )
-from tidal.methods.qpruner.torch import QuantizedLinear
+from qpruner.layers import QuantizedLinear
 
 
-def make_quantized_linear(*, in_features: int = 8, out_features: int = 4, seed: int = 0) -> QuantizedLinear:
+def make_quantized_linear(
+    *, in_features: int = 8, out_features: int = 4, seed: int = 0
+) -> QuantizedLinear:
     generator = torch.Generator(device="cpu")
     generator.manual_seed(seed)
     linear = torch.nn.Linear(in_features, out_features)
@@ -63,7 +65,11 @@ def test_grouped_same_input_scaled_code_does_not_materialize_repeated_inputs(mon
 
     grouped_same_input_scaled_code(modules, inputs)
 
-    assert (len(modules), inputs.numel() // inputs.shape[-1], inputs.shape[-1]) not in contiguous_calls
+    assert (
+        len(modules),
+        inputs.numel() // inputs.shape[-1],
+        inputs.shape[-1],
+    ) not in contiguous_calls
 
 
 def test_grouped_same_input_scaled_code_uses_single_fused_2d_weight_matmul(monkeypatch):
@@ -122,7 +128,9 @@ def test_grouped_qpruner_cache_summary_counts_memory_native_caches():
         "module_count": 2,
         "grouped_code_cache_bytes": sum(module.cached_code_bytes for module in modules),
         "grouped_aux_cache_bytes": sum(module.cached_aux_bytes for module in modules),
-        "grouped_scaled_code_cache_bytes": sum(module.cached_scaled_code_bytes for module in modules),
+        "grouped_scaled_code_cache_bytes": sum(
+            module.cached_scaled_code_bytes for module in modules
+        ),
     }
 
 

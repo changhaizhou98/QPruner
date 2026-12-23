@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Iterable, Mapping
 
 NameFilter = Callable[[str], bool]
 RoleLike = "ModuleRole | str"
@@ -20,7 +20,7 @@ class ModuleRole(str, Enum):
     OTHER = "other"
 
 
-DEFAULT_TIDAL_TARGET_ROLES = frozenset(
+DEFAULT_TARGET_ROLES = frozenset(
     {
         ModuleRole.ATTENTION,
         ModuleRole.MLP,
@@ -85,7 +85,7 @@ class LinearModuleInfo:
 
 
 __all__ = [
-    "DEFAULT_TIDAL_TARGET_ROLES",
+    "DEFAULT_TARGET_ROLES",
     "PRUNED_MODEL_TARGET_PRESETS",
     "TENSOR_NAME_SUFFIXES",
     "UNSAFE_DEFAULT_EXCLUDED_ROLES",
@@ -144,13 +144,18 @@ def normalize_role(role: ModuleRole | str) -> ModuleRole:
         raise ValueError(f"unknown module role {role!r}; expected one of: {valid}") from exc
 
 
-def normalize_target_roles(target_roles: Iterable[ModuleRole | str] | ModuleRole | str | None) -> frozenset[ModuleRole] | None:
+def normalize_target_roles(
+    target_roles: Iterable[ModuleRole | str] | ModuleRole | str | None,
+) -> frozenset[ModuleRole] | None:
     if target_roles is None:
         return None
     if isinstance(target_roles, (str, ModuleRole)):
         value = str(target_roles).strip().lower().replace("-", "_")
-        if value in {"modern", "default", "tidal", "method", "methods"} | PRUNED_MODEL_TARGET_PRESETS:
-            return DEFAULT_TIDAL_TARGET_ROLES
+        if (
+            value
+            in {"modern", "default", "tidal", "method", "methods"} | PRUNED_MODEL_TARGET_PRESETS
+        ):
+            return DEFAULT_TARGET_ROLES
         return frozenset({normalize_role(target_roles)})
     return frozenset(normalize_role(role) for role in target_roles)
 
@@ -213,13 +218,22 @@ def classify_linear_module_name(name: str) -> ModuleRole:
 
     moe_context = _has_any(lower, {"moe", "expert", "experts", "shared_expert", "shared_experts"})
     router_context = _has_any(lower, {"router", "route", "routing"})
-    if router_context or (moe_context and base in {"gate", "gate_proj", "router", "router_proj"} and "experts" not in parts):
+    if router_context or (
+        moe_context
+        and base in {"gate", "gate_proj", "router", "router_proj"}
+        and "experts" not in parts
+    ):
         return ModuleRole.MOE_ROUTER
 
-    if _path_has_any(parts, {"experts", "expert", "shared_experts", "shared_expert"}) or ".experts." in lower:
+    if (
+        _path_has_any(parts, {"experts", "expert", "shared_experts", "shared_expert"})
+        or ".experts." in lower
+    ):
         return ModuleRole.MOE_EXPERT
 
-    attention_context = _has_any(lower, {"self_attn", ".attn.", ".attention.", "attention", "cross_attn"})
+    attention_context = _has_any(
+        lower, {"self_attn", ".attn.", ".attention.", "attention", "cross_attn"}
+    )
     attention_bases = {
         "q_proj",
         "k_proj",
@@ -242,19 +256,30 @@ def classify_linear_module_name(name: str) -> ModuleRole:
         return ModuleRole.ATTENTION
 
     mlp_context = _has_any(lower, {".mlp.", ".ffn.", ".ff.", "feed_forward", "feedforward"})
-    mlp_bases = {"gate_proj", "up_proj", "down_proj", "fc1", "fc2", "w1", "w2", "w3", "c_fc", "c_proj"}
+    mlp_bases = {
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+        "fc1",
+        "fc2",
+        "w1",
+        "w2",
+        "w3",
+        "c_fc",
+        "c_proj",
+    }
     if mlp_context and base in mlp_bases:
         return ModuleRole.MLP
 
     return ModuleRole.OTHER
 
 
-def _role_is_selected(role: ModuleRole, include: frozenset[ModuleRole] | None, exclude: frozenset[ModuleRole] | None) -> bool:
+def _role_is_selected(
+    role: ModuleRole, include: frozenset[ModuleRole] | None, exclude: frozenset[ModuleRole] | None
+) -> bool:
     if include is not None and role not in include:
         return False
-    if exclude is not None and role in exclude:
-        return False
-    return True
+    return exclude is None or role not in exclude
 
 
 def build_linear_role_filter(
@@ -288,7 +313,9 @@ def build_pruned_module_name_filter(
     """Build a selector from LLM-Pruner/WANDA module lists, masks, or state dicts."""
 
     names = names_or_state.keys() if isinstance(names_or_state, Mapping) else names_or_state
-    canonical_names = frozenset(canonicalize_module_name(name) for name in names if str(name).strip())
+    canonical_names = frozenset(
+        canonicalize_module_name(name) for name in names if str(name).strip()
+    )
     role_filter = build_linear_role_filter(target_roles=target_roles, exclude_roles=exclude_roles)
 
     def name_filter(name: str) -> bool:

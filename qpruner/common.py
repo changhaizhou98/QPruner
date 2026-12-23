@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Callable, Sequence
 
-from tidal.data import build_text_calibration_batches, load_calibration_texts
-from tidal.targets import build_pruned_module_name_filter, load_pruner_target_names
+from qpruner.data import build_text_calibration_batches, load_calibration_texts
+from qpruner.targets import build_pruned_module_name_filter, load_pruner_target_names
 
 
 def load_or_use_causal_lm(
@@ -22,7 +22,7 @@ def load_or_use_causal_lm(
     loaded_model_id = model_id or "in-memory"
     effective_target_roles = target_roles
     if model is not None:
-        # Only relocate a caller-supplied model when a device was explicitly requested.
+        # The workflow resolves its execution device before loading.
         if device is not None and hasattr(model, "to"):
             model = model.to(device)
         return model, loaded_model_id, effective_target_roles
@@ -74,6 +74,7 @@ def merge_pruner_filter(
 
 def build_calibration_batches_from_text(
     *,
+    revision: str | None = None,
     calibration_data: str | Path | Sequence[str] | None,
     calibration_text_field: str,
     calibration_max_samples: int,
@@ -95,11 +96,14 @@ def build_calibration_batches_from_text(
     texts = texts[: max(0, calibration_max_samples)]
     if tokenizer is None:
         if model_id is None:
-            raise ValueError("tokenizer is required when calibration_data is used with an in-memory model")
+            raise ValueError(
+                "tokenizer is required when calibration_data is used with an in-memory model"
+            )
         from transformers import AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(
             model_id,
+            revision=revision,
             cache_dir=cache_dir,
             local_files_only=local_files_only,
             trust_remote_code=trust_remote_code,

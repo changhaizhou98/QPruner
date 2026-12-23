@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Iterable, Mapping
 
 import torch
 
@@ -53,7 +53,9 @@ def build_text_calibration_batches(
             return_attention_mask=True,
         )
         input_ids = _as_int_list(encoded["input_ids"])[:max_length]
-        attention_mask = _as_int_list(encoded.get("attention_mask", [1] * len(input_ids)))[: len(input_ids)]
+        attention_mask = _as_int_list(encoded.get("attention_mask", [1] * len(input_ids)))[
+            : len(input_ids)
+        ]
         if len(input_ids) == 0:
             continue
         pad_length = max_length - len(input_ids)
@@ -73,13 +75,17 @@ def build_text_calibration_batches(
     batches: list[dict[str, torch.Tensor]] = []
     for start in range(0, len(encoded_rows), batch_size):
         rows = encoded_rows[start : start + batch_size]
-        input_ids = torch.tensor([row["input_ids"] for row in rows], dtype=torch.long, device=device)
-        attention_mask = torch.tensor([row["attention_mask"] for row in rows], dtype=torch.long, device=device)
+        input_ids = torch.tensor(
+            [row["input_ids"] for row in rows], dtype=torch.long, device=device
+        )
+        attention_mask = torch.tensor(
+            [row["attention_mask"] for row in rows], dtype=torch.long, device=device
+        )
         batches.append(
             {
                 "input_ids": input_ids,
                 "attention_mask": attention_mask,
-                "labels": input_ids.clone(),
+                "labels": input_ids.masked_fill(attention_mask == 0, -100),
             }
         )
     return batches

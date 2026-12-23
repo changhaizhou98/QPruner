@@ -5,7 +5,7 @@ from typing import Any
 
 import torch
 
-from tidal.methods.qpruner.torch import QuantizedLinear
+from qpruner.layers import QuantizedLinear
 
 __all__ = [
     "grouped_qpruner_cache_summary",
@@ -31,7 +31,9 @@ def _scaled_code_weight(module: QuantizedLinear, reference: torch.Tensor) -> tor
     return cached_codes.to(dtype=reference.dtype, device=reference.device)
 
 
-def _validate_grouped_inputs(modules: Sequence[QuantizedLinear], grouped_inputs: torch.Tensor) -> None:
+def _validate_grouped_inputs(
+    modules: Sequence[QuantizedLinear], grouped_inputs: torch.Tensor
+) -> None:
     if not modules:
         raise ValueError("at least one module is required")
     if grouped_inputs.ndim != 3:
@@ -48,12 +50,18 @@ def _validate_grouped_inputs(modules: Sequence[QuantizedLinear], grouped_inputs:
             raise ValueError("all grouped modules must have the same in_features and out_features")
 
 
-def sequential_scaled_code_group(modules: Sequence[QuantizedLinear], grouped_inputs: torch.Tensor) -> torch.Tensor:
+def sequential_scaled_code_group(
+    modules: Sequence[QuantizedLinear], grouped_inputs: torch.Tensor
+) -> torch.Tensor:
     _validate_grouped_inputs(modules, grouped_inputs)
-    return torch.stack([module(grouped_inputs[index]) for index, module in enumerate(modules)], dim=0)
+    return torch.stack(
+        [module(grouped_inputs[index]) for index, module in enumerate(modules)], dim=0
+    )
 
 
-def grouped_scaled_code_bmm(modules: Sequence[QuantizedLinear], grouped_inputs: torch.Tensor) -> torch.Tensor:
+def grouped_scaled_code_bmm(
+    modules: Sequence[QuantizedLinear], grouped_inputs: torch.Tensor
+) -> torch.Tensor:
     _validate_grouped_inputs(modules, grouped_inputs)
 
     code_weights: list[torch.Tensor] = []
@@ -65,7 +73,9 @@ def grouped_scaled_code_bmm(modules: Sequence[QuantizedLinear], grouped_inputs: 
         scales.append(module._forward_scale(module_inputs).reshape(()))
         bias = module._forward_bias(module_inputs)
         if bias is None:
-            bias = torch.zeros(module.out_features, dtype=grouped_inputs.dtype, device=grouped_inputs.device)
+            bias = torch.zeros(
+                module.out_features, dtype=grouped_inputs.dtype, device=grouped_inputs.device
+            )
         biases.append(bias)
 
     stacked_codes = torch.stack(code_weights, dim=0)
@@ -98,7 +108,10 @@ def grouped_same_input_scaled_code_bmm(
     scales: list[torch.Tensor] = []
     biases: list[torch.Tensor] = []
     for module in modules:
-        if module.in_features != modules[0].in_features or module.out_features != modules[0].out_features:
+        if (
+            module.in_features != modules[0].in_features
+            or module.out_features != modules[0].out_features
+        ):
             raise ValueError("all grouped modules must have the same in_features and out_features")
         code_weights.append(_scaled_code_weight(module, reference))
         scales.append(module._forward_scale(inputs).reshape(()))
@@ -110,7 +123,9 @@ def grouped_same_input_scaled_code_bmm(
     stacked_codes = torch.stack(code_weights, dim=0)
     flat_outputs = torch.matmul(flat_inputs, stacked_codes.transpose(1, 2))
     flat_outputs = flat_outputs * torch.stack(scales, dim=0).reshape(len(modules), 1, 1)
-    flat_outputs = flat_outputs + torch.stack(biases, dim=0).reshape(len(modules), 1, modules[0].out_features)
+    flat_outputs = flat_outputs + torch.stack(biases, dim=0).reshape(
+        len(modules), 1, modules[0].out_features
+    )
     output_shape = (*inputs.shape[:-1], modules[0].out_features)
     return tuple(flat_outputs[index].reshape(output_shape) for index in range(len(modules)))
 
@@ -132,7 +147,10 @@ def grouped_same_input_scaled_code_fused_2d(
     scales: list[torch.Tensor] = []
     biases: list[torch.Tensor] = []
     for module in modules:
-        if module.in_features != modules[0].in_features or module.out_features != modules[0].out_features:
+        if (
+            module.in_features != modules[0].in_features
+            or module.out_features != modules[0].out_features
+        ):
             raise ValueError("all grouped modules must have the same in_features and out_features")
         code_weights.append(_scaled_code_weight(module, reference))
         scales.append(module._forward_scale(inputs).reshape(()))
@@ -143,9 +161,13 @@ def grouped_same_input_scaled_code_fused_2d(
 
     fused_codes = torch.cat(code_weights, dim=0)
     flat_outputs = torch.matmul(flat_inputs, fused_codes.transpose(0, 1))
-    flat_outputs = flat_outputs.reshape(flat_inputs.shape[0], len(modules), modules[0].out_features).transpose(0, 1)
+    flat_outputs = flat_outputs.reshape(
+        flat_inputs.shape[0], len(modules), modules[0].out_features
+    ).transpose(0, 1)
     flat_outputs = flat_outputs * torch.stack(scales, dim=0).reshape(len(modules), 1, 1)
-    flat_outputs = flat_outputs + torch.stack(biases, dim=0).reshape(len(modules), 1, modules[0].out_features)
+    flat_outputs = flat_outputs + torch.stack(biases, dim=0).reshape(
+        len(modules), 1, modules[0].out_features
+    )
     output_shape = (*inputs.shape[:-1], modules[0].out_features)
     return tuple(flat_outputs[index].reshape(output_shape) for index in range(len(modules)))
 
@@ -155,5 +177,7 @@ def grouped_qpruner_cache_summary(modules: Sequence[QuantizedLinear]) -> dict[st
         "module_count": len(modules),
         "grouped_code_cache_bytes": sum(module.cached_code_bytes for module in modules),
         "grouped_aux_cache_bytes": sum(module.cached_aux_bytes for module in modules),
-        "grouped_scaled_code_cache_bytes": sum(module.cached_scaled_code_bytes for module in modules),
+        "grouped_scaled_code_cache_bytes": sum(
+            module.cached_scaled_code_bytes for module in modules
+        ),
     }

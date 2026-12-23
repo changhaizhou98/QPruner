@@ -18,8 +18,8 @@ class TinyBlock(nn.Module):
 
 
 def test_qpruner_compress_accepts_importances_and_saves_summary(tmp_path):
-    from tidal.methods.qpruner.torch import QuantizedLinear
-    from tidal.workflows import qpruner_compress
+    from qpruner.layers import QuantizedLinear
+    from qpruner.workflow import qpruner_compress
 
     torch.manual_seed(0)
     model = TinyBlock()
@@ -48,7 +48,7 @@ def test_qpruner_compress_accepts_importances_and_saves_summary(tmp_path):
 
 
 def test_qpruner_compress_skips_calibration_loading_when_importances_are_given():
-    from tidal.workflows.compression import qpruner_compress
+    from qpruner.workflow import qpruner_compress
 
     model = TinyBlock()
 
@@ -66,7 +66,7 @@ def test_qpruner_compress_skips_calibration_loading_when_importances_are_given()
 
 
 def test_qpruner_compress_combines_pruner_targets_with_importances(tmp_path):
-    from tidal.workflows.compression import qpruner_compress
+    from qpruner.workflow import qpruner_compress
 
     target_path = tmp_path / "targets.txt"
     target_path.write_text("base_model.model.fc1.weight\n")
@@ -85,9 +85,9 @@ def test_qpruner_compress_combines_pruner_targets_with_importances(tmp_path):
     assert result.summary["bitwidths"] == {"fc1": 2}
 
 
-def test_tidal_cli_compress_qpruner_help_lists_public_options():
+def test_cli_compress_qpruner_help_lists_public_options():
     result = subprocess.run(
-        [sys.executable, "-m", "tidal.cli.main", "compress", "qpruner", "--help"],
+        [sys.executable, "-m", "qpruner", "--help"],
         check=True,
         capture_output=True,
         text=True,

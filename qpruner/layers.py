@@ -1,23 +1,28 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Callable, Mapping, Sequence
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from tidal.methods.qpruner.core import BitwidthConfig, allocate_bitwidths, bayesian_refine_bitwidths, layer_mutual_information
-from tidal.model_support import compose_name_filter
+from qpruner.core import (
+    BitwidthConfig,
+    allocate_bitwidths,
+    bayesian_refine_bitwidths,
+    layer_mutual_information,
+)
+from qpruner.model_support import compose_name_filter
 
 __all__ = [
-    "QuantizationPlan",
     "QPrunerRun",
+    "QuantizationPlan",
     "QuantizedLinear",
-    "collect_linear_layer_sizes",
-    "build_quantization_plan",
     "apply_mixed_precision_quantization",
+    "build_quantization_plan",
+    "collect_linear_layer_sizes",
     "collect_linear_mutual_information",
     "run_qpruner_mixed_precision",
 ]
@@ -40,7 +45,14 @@ class QPrunerRun:
 class QuantizedLinear(nn.Module):
     """Small n-bit symmetric Linear backend for QPruner plans."""
 
-    def __init__(self, weight_codes: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor | None, *, bits: int):
+    def __init__(
+        self,
+        weight_codes: torch.Tensor,
+        scale: torch.Tensor,
+        bias: torch.Tensor | None,
+        *,
+        bits: int,
+    ):
         super().__init__()
         if bits < 2 or bits > 8:
             raise ValueError("bits must be in [2, 8]")
@@ -48,7 +60,9 @@ class QuantizedLinear(nn.Module):
         self.in_features = int(weight_codes.shape[1])
         self.out_features = int(weight_codes.shape[0])
         self.code_count = int(weight_codes.numel())
-        packed_weight_codes = self._pack_weight_codes(weight_codes, self.bits).to(device=weight_codes.device)
+        packed_weight_codes = self._pack_weight_codes(weight_codes, self.bits).to(
+            device=weight_codes.device
+        )
         self.register_buffer("packed_weight_codes", packed_weight_codes)
         self.register_buffer("scale", scale.reshape(()).to(torch.float32))
         self.register_buffer("_cached_weight", None)
@@ -70,7 +84,9 @@ class QuantizedLinear(nn.Module):
         if codes.numel() == 0:
             return torch.empty(0, dtype=torch.uint8)
         if int(codes.min()) < -qmax or int(codes.max()) > qmax:
-            raise ValueError(f"weight codes must be in [-{qmax}, {qmax}] for {bits}-bit quantization")
+            raise ValueError(
+                f"weight codes must be in [-{qmax}, {qmax}] for {bits}-bit quantization"
+            )
         unsigned = (codes.to(torch.long) + qmax).to(torch.long)
         packed_len = (int(unsigned.numel()) * bits + 7) // 8
         mask = (1 << bits) - 1
@@ -122,7 +138,9 @@ class QuantizedLinear(nn.Module):
             unsigned = packed[byte_indices] >> shifts
             crosses_byte = shifts + bits > 8
             if bool(crosses_byte.any()):
-                unsigned[crosses_byte] += packed[byte_indices[crosses_byte] + 1] << (8 - shifts[crosses_byte])
+                unsigned[crosses_byte] += packed[byte_indices[crosses_byte] + 1] << (
+                    8 - shifts[crosses_byte]
+                )
             unsigned = unsigned & mask
         signed = unsigned.to(torch.int16) - qmax
         return signed.reshape(out_features, in_features).to(torch.int8)
@@ -142,12 +160,16 @@ class QuantizedLinear(nn.Module):
         ).to(device=self.code_device)
 
     @classmethod
-    def from_linear(cls, module: nn.Linear, *, bits: int) -> "QuantizedLinear":
+    def from_linear(cls, module: nn.Linear, *, bits: int) -> QuantizedLinear:
         if bits < 2 or bits > 8:
             raise ValueError("bits must be in [2, 8]")
         weight = module.weight.detach().to(torch.float32)
         qmax = (1 << (bits - 1)) - 1
-        max_abs = torch.max(torch.abs(weight)) if weight.numel() else torch.tensor(0.0, device=weight.device)
+        max_abs = (
+            torch.max(torch.abs(weight))
+            if weight.numel()
+            else torch.tensor(0.0, device=weight.device)
+        )
         if float(max_abs) == 0.0:
             scale = torch.tensor(1.0, device=weight.device)
             codes = torch.zeros_like(weight, dtype=torch.int8)
@@ -297,7 +319,11 @@ class QuantizedLinear(nn.Module):
 
     def _forward_scale(self, inputs: torch.Tensor) -> torch.Tensor:
         cached_scale = self._cached_scale
-        if cached_scale is not None and cached_scale.dtype == inputs.dtype and cached_scale.device == inputs.device:
+        if (
+            cached_scale is not None
+            and cached_scale.dtype == inputs.dtype
+            and cached_scale.device == inputs.device
+        ):
             return cached_scale
         return self.scale.to(dtype=inputs.dtype, device=inputs.device)
 
@@ -305,7 +331,11 @@ class QuantizedLinear(nn.Module):
         if self.bias is None:
             return None
         cached_bias = self._cached_bias
-        if cached_bias is not None and cached_bias.dtype == inputs.dtype and cached_bias.device == inputs.device:
+        if (
+            cached_bias is not None
+            and cached_bias.dtype == inputs.dtype
+            and cached_bias.device == inputs.device
+        ):
             return cached_bias
         return self.bias.to(dtype=inputs.dtype, device=inputs.device)
 
@@ -405,6 +435,10 @@ def build_quantization_plan(
     )
     if set(importances) != set(layer_sizes):
         raise ValueError("importances must contain exactly the model linear layers")
+    if refine_trials < 0:
+        raise ValueError("refine_trials must be nonnegative")
+    if refine_trials > 0 and objective is None:
+        raise ValueError("refinement requires an objective callback")
     if objective is not None and refine_trials > 0:
         result = bayesian_refine_bitwidths(
             importances,
@@ -442,10 +476,9 @@ def apply_mixed_precision_quantization(
     for name, bits in config.items():
         module = modules[name]
         if not isinstance(module, nn.Linear):
-            raise ValueError(f"{name} is not a torch.nn.Linear module")
+            raise TypeError(f"{name} is not a torch.nn.Linear module")
         _set_submodule(target, name, QuantizedLinear.from_linear(module, bits=int(bits)))
     return target
-
 
 
 def _run_model(model: nn.Module, batch: object) -> object:
@@ -458,19 +491,38 @@ def _run_model(model: nn.Module, batch: object) -> object:
     return model(batch)
 
 
-def _default_predictions(output: object) -> torch.Tensor:
+def _last_token(tensor: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    if mask is None:
+        return tensor[:, -1]
+    mask = mask.to(device=tensor.device, dtype=torch.bool)
+    if mask.shape != tensor.shape[:2] or not mask.any(dim=1).all():
+        raise ValueError("attention_mask must identify at least one token in each sequence")
+    positions = torch.arange(tensor.shape[1], device=tensor.device).expand_as(mask)
+    last = positions.masked_fill(~mask, -1).amax(dim=1)
+    return tensor[torch.arange(tensor.shape[0], device=tensor.device), last]
+
+
+def _default_predictions(output: object, mask: torch.Tensor | None = None) -> torch.Tensor:
+    if isinstance(output, Mapping):
+        output = output["logits"]
     if hasattr(output, "logits"):
         output = output.logits
     if isinstance(output, (tuple, list)):
         output = output[0]
     if not torch.is_tensor(output):
-        raise TypeError("model output must be a Tensor, tuple/list of Tensor, or object with logits")
+        raise TypeError(
+            "model output must be a Tensor, tuple/list of Tensor, or object with logits"
+        )
     tensor = output.detach()
     if tensor.ndim == 0:
         return tensor.reshape(1).cpu()
     if tensor.ndim == 1:
         return tensor.cpu()
-    return torch.argmax(tensor.reshape(tensor.shape[0], -1), dim=1).cpu()
+    if tensor.ndim == 3:
+        tensor = _last_token(tensor, mask)
+    if tensor.ndim != 2:
+        raise ValueError("pass prediction_fn for outputs other than [B, V] or [B, T, V]")
+    return torch.argmax(tensor, dim=-1).cpu()
 
 
 def collect_linear_mutual_information(
@@ -485,8 +537,9 @@ def collect_linear_mutual_information(
 ) -> dict[str, float]:
     """Run representative data through a model and compute I(layer output; prediction).
 
-    This is the QPruner paper step that records each layer output X and the final
-    prediction Y on representative samples before mixed-precision allocation.
+    For sequence models each example contributes the mean activation at its
+    last valid token and the predicted next token ID. Supply prediction_fn to
+    choose a task-specific target statistic. Set model.eval() for inference.
     """
 
     selected_name_filter = compose_name_filter(
@@ -497,13 +550,16 @@ def collect_linear_mutual_information(
     modules = {
         name: module
         for name, module in model.named_modules()
-        if name and isinstance(module, nn.Linear) and (selected_name_filter is None or selected_name_filter(name))
+        if name
+        and isinstance(module, nn.Linear)
+        and (selected_name_filter is None or selected_name_filter(name))
     }
     if not modules:
         raise ValueError("model does not contain matching torch.nn.Linear modules")
     if not batches:
         raise ValueError("batches must not be empty")
 
+    mask: torch.Tensor | None = None
     layer_outputs: dict[str, list[torch.Tensor]] = {name: [] for name in modules}
     handles = []
 
@@ -512,7 +568,11 @@ def collect_linear_mutual_information(
             value = output[0] if isinstance(output, (tuple, list)) else output
             if not torch.is_tensor(value):
                 raise TypeError(f"{name} output is not a Tensor")
-            layer_outputs[name].append(value.detach().cpu())
+            value = value.detach()
+            if value.ndim == 3:
+                value = _last_token(value, mask)
+            # Retain one FP32 statistic per sample, including on BF16 backbones.
+            layer_outputs[name].append(value.float().reshape(value.shape[0], -1).mean(dim=1).cpu())
 
         return hook
 
@@ -525,22 +585,32 @@ def collect_linear_mutual_information(
         model.eval()
         with torch.no_grad():
             for batch in batches:
-                output = _run_model(model, batch)
-                pred = (prediction_fn or _default_predictions)(output)
+                mask = batch.get("attention_mask") if isinstance(batch, Mapping) else None
+                inputs = (
+                    {k: v for k, v in batch.items() if k != "labels"}
+                    if isinstance(batch, Mapping)
+                    else batch
+                )
+                output = _run_model(model, inputs)
+                pred = (
+                    prediction_fn(output) if prediction_fn else _default_predictions(output, mask)
+                )
                 if not torch.is_tensor(pred):
                     pred = torch.as_tensor(pred)
-                predictions.append(pred.detach().cpu().reshape(-1))
+                predictions.append(pred.detach().cpu().float().reshape(-1))
     finally:
         for handle in handles:
             handle.remove()
         model.train(was_training)
 
     y = torch.cat(predictions, dim=0).numpy()
+    if y.size < 2:
+        raise ValueError("mutual information requires at least two calibration samples")
     arrays: dict[str, object] = {}
     for name, chunks in layer_outputs.items():
         if not chunks:
             raise ValueError(f"no outputs were captured for {name}")
-        arrays[name] = torch.cat([chunk.reshape(chunk.shape[0], -1) for chunk in chunks], dim=0).numpy()
+        arrays[name] = torch.cat(chunks).numpy()
     return layer_mutual_information(arrays, y, bins=bins)
 
 
@@ -563,8 +633,8 @@ def run_qpruner_mixed_precision(
 ) -> QPrunerRun:
     """Run the QPruner mixed-precision path for a pruned Torch model.
 
-    This combines the paper steps: calibration MI collection, memory-constrained
-    bitwidth initialization, optional GP Bayesian refinement, and module rewrite.
+    Collect calibration MI, allocate bits, optionally refine with a user
+    objective, then replace the selected linear layers.
     """
 
     importances = collect_linear_mutual_information(

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import product
 from math import erf, sqrt
-from typing import Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -50,6 +50,8 @@ def discrete_mutual_information(x: np.ndarray, y: np.ndarray, *, bins: int = 16)
         raise ValueError("bins must be greater than 1")
     x_flat = _as_1d(np.asarray(x, dtype=np.float64))
     y_flat = _as_1d(np.asarray(y, dtype=np.float64))
+    if not np.isfinite(x_flat).all() or not np.isfinite(y_flat).all():
+        raise ValueError("non-finite calibration data")
     if x_flat.shape[0] != y_flat.shape[0]:
         raise ValueError("x and y must have the same number of samples")
 
@@ -77,9 +79,9 @@ def layer_mutual_information(
 
 
 def _normalize_bits(candidate_bits: Sequence[int]) -> list[int]:
-    bits = sorted(set(int(bit) for bit in candidate_bits))
-    if not bits or bits[0] <= 0:
-        raise ValueError("candidate_bits must contain positive integers")
+    bits = sorted({int(bit) for bit in candidate_bits})
+    if not bits or bits[0] < 2 or bits[-1] > 8 or any(float(b) != int(b) for b in candidate_bits):
+        raise ValueError("candidate_bits must contain integers in [2, 8]")
     return bits
 
 
@@ -89,6 +91,10 @@ def _memory_budget(
     max_memory_bits: int | None,
     max_average_bits: float | None,
 ) -> int:
+    if not layer_sizes:
+        raise ValueError("at least one layer is required")
+    if max_memory_bits is not None and max_average_bits is not None:
+        raise ValueError("provide one budget, in total bits or average bits")
     if any(size <= 0 for size in layer_sizes.values()):
         raise ValueError("layer_sizes must be positive")
     if max_memory_bits is None:
@@ -124,14 +130,20 @@ def enumerate_bitwidth_configs(
     if set(names) != set(layer_sizes):
         raise ValueError("layer_names and layer_sizes must contain the same layers")
     bits = _normalize_bits(candidate_bits)
-    budget = _memory_budget(layer_sizes, max_memory_bits=max_memory_bits, max_average_bits=max_average_bits)
+    budget = _memory_budget(
+        layer_sizes, max_memory_bits=max_memory_bits, max_average_bits=max_average_bits
+    )
 
+    if len(bits) ** len(names) > 100_000:
+        raise ValueError("use bayesian_refine_bitwidths instead of enumerating large spaces")
     configs: list[BitwidthConfig] = []
     for choices in product(bits, repeat=len(names)):
         config = {name: int(bit) for name, bit in zip(names, choices)}
         if config_memory_bits(config, layer_sizes) <= budget:
             configs.append(config)
-    configs.sort(key=lambda cfg: (config_memory_bits(cfg, layer_sizes), tuple(cfg[name] for name in names)))
+    configs.sort(
+        key=lambda cfg: (config_memory_bits(cfg, layer_sizes), tuple(cfg[name] for name in names))
+    )
     return configs
 
 
@@ -154,6 +166,8 @@ def allocate_bitwidths(
         max_average_bits=max_average_bits,
     )
 
+    if any(not np.isfinite(v) or v < 0 for v in importances.values()):
+        raise ValueError("importances must be finite and nonnegative")
     config = {name: bits[0] for name in importances}
     used = config_memory_bits(config, layer_sizes)
     if used > max_memory_bits:
@@ -180,7 +194,9 @@ def allocate_bitwidths(
         used += added
 
 
-def _config_features(config: Mapping[str, int], names: Sequence[str], bits: Sequence[int]) -> np.ndarray:
+def _config_features(
+    config: Mapping[str, int], names: Sequence[str], bits: Sequence[int]
+) -> np.ndarray:
     lo = np.log2(min(bits))
     span = np.log2(max(bits)) - lo or 1.0
     return np.array([(np.log2(config[name]) - lo) / span for name in names], dtype=np.float64)
@@ -243,61 +259,80 @@ def bayesian_refine_bitwidths(
         raise ValueError("max_trials must be positive")
     bits = _normalize_bits(candidate_bits)
     names = list(importances)
-    candidates = enumerate_bitwidth_configs(
-        names,
-        layer_sizes,
-        candidate_bits=bits,
-        max_memory_bits=max_memory_bits,
-        max_average_bits=max_average_bits,
+    budget = _memory_budget(
+        layer_sizes, max_memory_bits=max_memory_bits, max_average_bits=max_average_bits
     )
-    if not candidates:
-        raise ValueError("no feasible bitwidth configs")
-
     rng = np.random.default_rng(seed)
+    start = (
+        dict(init_config)
+        if init_config is not None
+        else allocate_bitwidths(
+            importances, layer_sizes, candidate_bits=bits, max_memory_bits=budget
+        )
+    )
+    if any(b not in bits for b in start.values()):
+        raise ValueError("init_config must use the candidate bitwidths")
+    if config_memory_bits(start, layer_sizes) > budget:
+        raise ValueError("init_config exceeds memory budget")
+    if len(bits) ** len(names) <= 4096:
+        candidates = enumerate_bitwidth_configs(
+            names, layer_sizes, candidate_bits=bits, max_memory_bits=budget
+        )
+    else:
+        # Sampling starts at the cheapest feasible precision. Each additional
+        # allocation is charged as it is drawn, so even a tight budget works.
+        minimum = {name: bits[0] for name in names}
+        slack = budget - config_memory_bits(minimum, layer_sizes)
+        if slack < 0:
+            raise ValueError("lowest precision exceeds memory budget")
+        pool = {tuple(start[n] for n in names): start, tuple(minimum.values()): minimum}
+        limit = max(128, max_trials * 8)
+        if slack >= (bits[1] - bits[0]) * min(layer_sizes.values()):
+            for _ in range(limit * 6):
+                remaining = slack
+                draw = dict(minimum)
+                for idx in rng.permutation(len(names)):
+                    name = names[idx]
+                    affordable = [b for b in bits if (b - bits[0]) * layer_sizes[name] <= remaining]
+                    draw[name] = affordable[int(rng.integers(len(affordable)))]
+                    remaining -= (draw[name] - bits[0]) * layer_sizes[name]
+                pool[tuple(draw[n] for n in names)] = draw
+                if len(pool) >= limit:
+                    break
+        candidates = list(pool.values())
     unevaluated = [dict(candidate) for candidate in candidates]
     evaluations: list[BitwidthEvaluation] = []
 
-    def pop_config(config: BitwidthConfig) -> BitwidthConfig:
-        for index, candidate in enumerate(unevaluated):
-            if candidate == config:
-                return unevaluated.pop(index)
-        return unevaluated.pop(0)
-
-    start = init_config or allocate_bitwidths(
-        importances,
-        layer_sizes,
-        candidate_bits=bits,
-        max_memory_bits=max_memory_bits,
-        max_average_bits=max_average_bits,
-    )
-    if config_memory_bits(start, layer_sizes) > _memory_budget(
-        layer_sizes,
-        max_memory_bits=max_memory_bits,
-        max_average_bits=max_average_bits,
-    ):
-        raise ValueError("init_config exceeds memory budget")
-
     while unevaluated and len(evaluations) < min(max_trials, len(candidates)):
         if not evaluations:
-            config = pop_config(start)
+            config = unevaluated.pop(unevaluated.index(start))
         elif len(evaluations) == 1:
             config = unevaluated.pop(int(rng.integers(0, len(unevaluated))))
         else:
-            train_x = np.vstack([_config_features(item.config, names, bits) for item in evaluations])
+            train_x = np.vstack(
+                [_config_features(item.config, names, bits) for item in evaluations]
+            )
             train_y = np.asarray([item.score for item in evaluations], dtype=np.float64)
             remaining_x = np.vstack([_config_features(item, names, bits) for item in unevaluated])
             mu, sigma = _gp_scores(remaining_x, train_x, train_y)
             best_score = float(np.max(train_y))
-            acquisition = np.array([
-                _expected_improvement(float(m), float(s), best_score, exploration) for m, s in zip(mu, sigma)
-            ])
+            acquisition = np.array(
+                [
+                    _expected_improvement(float(m), float(s), best_score, exploration)
+                    for m, s in zip(mu, sigma)
+                ]
+            )
             best_value = float(np.max(acquisition))
             ties = np.flatnonzero(np.isclose(acquisition, best_value))
             chosen = int(rng.choice(ties))
             config = unevaluated.pop(chosen)
 
         score = float(objective(dict(config)))
-        evaluations.append(BitwidthEvaluation(dict(config), score, config_memory_bits(config, layer_sizes)))
+        if not np.isfinite(score):
+            raise ValueError("objective must return a finite score")
+        evaluations.append(
+            BitwidthEvaluation(dict(config), score, config_memory_bits(config, layer_sizes))
+        )
 
     best = max(evaluations, key=lambda item: item.score)
     return BitwidthSearchResult(dict(best.config), best.score, best.memory_bits, tuple(evaluations))
@@ -306,8 +341,8 @@ def bayesian_refine_bitwidths(
 def quantize_symmetric(values: np.ndarray, *, bits: int) -> QuantizedTensor:
     """Symmetric per-tensor quantization with dequantization support."""
 
-    if bits < 2:
-        raise ValueError("bits must be >= 2")
+    if not 2 <= bits <= 8:
+        raise ValueError("bits must be in [2, 8]")
     array = np.asarray(values, dtype=np.float64)
     qmax = (1 << (bits - 1)) - 1
     max_abs = float(np.max(np.abs(array))) if array.size else 0.0

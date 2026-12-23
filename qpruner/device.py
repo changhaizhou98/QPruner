@@ -15,12 +15,12 @@ def _npu_available() -> bool:
     """Return True only if torch_npu is importable and reports an available NPU."""
     try:
         import torch_npu  # noqa: F401
-    except Exception:
+    except (ImportError, OSError, RuntimeError, AttributeError):
         return False
     npu = getattr(torch, "npu", None)
     try:
         return bool(npu is not None and npu.is_available())
-    except Exception:
+    except (ImportError, OSError, RuntimeError, AttributeError):
         return False
 
 
