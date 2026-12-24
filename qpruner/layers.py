@@ -12,6 +12,7 @@ from qpruner.core import (
     BitwidthConfig,
     allocate_bitwidths,
     bayesian_refine_bitwidths,
+    empirical_mutual_information,
     layer_mutual_information,
 )
 from qpruner.model_support import compose_name_filter
@@ -525,6 +526,33 @@ def _default_predictions(output: object, mask: torch.Tensor | None = None) -> to
     return torch.argmax(tensor, dim=-1).cpu()
 
 
+def _activation_codes(rows, bins):
+    """Quantize full activation vectors with deterministic farthest-first k-means."""
+    if bins < 2 or not torch.isfinite(rows).all():
+        raise ValueError("need finite activations and at least two bins")
+    x = rows.float()
+    # Work with distances to a small set of centers, never a full sample matrix.
+    centers = [x[0]]
+    distance = (x - centers[0]).square().sum(-1)
+    for _ in range(1, min(bins, len(rows))):
+        index = int(distance.argmax())
+        if distance[index] == 0:
+            break
+        centers.append(x[index])
+        distance = torch.minimum(distance, (x - x[index]).square().sum(-1))
+    centers = torch.stack(centers)
+    previous = None
+    for _ in range(20):
+        choices = torch.cdist(x, centers).argmin(-1)
+        if previous is not None and torch.equal(choices, previous):
+            break
+        previous = choices
+        sums = torch.zeros_like(centers).index_add_(0, choices, x)
+        counts = torch.bincount(choices, minlength=len(centers)).unsqueeze(1)
+        centers = torch.where(counts > 0, sums / counts.clamp_min(1), centers)
+    return choices.numpy()
+
+
 def collect_linear_mutual_information(
     model: nn.Module,
     batches: Sequence[object],
@@ -559,6 +587,10 @@ def collect_linear_mutual_information(
     if not batches:
         raise ValueError("batches must not be empty")
 
+    return _collect_mi(model, batches, modules, prediction_fn, bins, vector=False)
+
+
+def _collect_mi(model, batches, modules, prediction_fn, bins, *, vector):
     mask: torch.Tensor | None = None
     layer_outputs: dict[str, list[torch.Tensor]] = {name: [] for name in modules}
     handles = []
@@ -571,15 +603,15 @@ def collect_linear_mutual_information(
             value = value.detach()
             if value.ndim == 3:
                 value = _last_token(value, mask)
-            # Retain one FP32 statistic per sample, including on BF16 backbones.
-            layer_outputs[name].append(value.float().reshape(value.shape[0], -1).mean(dim=1).cpu())
+            rows = value.float().reshape(value.shape[0], -1)
+            layer_outputs[name].append((rows if vector else rows.mean(dim=1)).cpu().clone())
 
         return hook
 
     for name, module in modules.items():
         handles.append(module.register_forward_hook(make_hook(name)))
 
-    was_training = model.training
+    modes = [(layer, layer.training) for layer in model.modules()]
     predictions: list[torch.Tensor] = []
     try:
         model.eval()
@@ -597,11 +629,20 @@ def collect_linear_mutual_information(
                 )
                 if not torch.is_tensor(pred):
                     pred = torch.as_tensor(pred)
-                predictions.append(pred.detach().cpu().float().reshape(-1))
+                pred = pred.detach().cpu().reshape(-1)
+                if pred.is_floating_point():
+                    pred = pred.float()
+                if any(
+                    len(chunks) != len(predictions) + 1 or len(chunks[-1]) != len(pred)
+                    for chunks in layer_outputs.values()
+                ):
+                    raise ValueError("expected one activation per prediction from each layer")
+                predictions.append(pred)
     finally:
         for handle in handles:
             handle.remove()
-        model.train(was_training)
+        for layer, mode in modes:
+            layer.training = mode
 
     y = torch.cat(predictions, dim=0).numpy()
     if y.size < 2:
@@ -610,7 +651,10 @@ def collect_linear_mutual_information(
     for name, chunks in layer_outputs.items():
         if not chunks:
             raise ValueError(f"no outputs were captured for {name}")
-        arrays[name] = torch.cat(chunks).numpy()
+        rows = torch.cat(chunks)
+        arrays[name] = _activation_codes(rows, bins) if vector else rows.numpy()
+    if vector:
+        return {name: empirical_mutual_information(codes, y) for name, codes in arrays.items()}
     return layer_mutual_information(arrays, y, bins=bins)
 
 

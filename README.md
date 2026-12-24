@@ -1,6 +1,6 @@
 # QPruner
 
-Choose a bit width for each linear map of a pruned model. A calibration pass estimates layer importance from mutual information. An optional Gaussian process proposes alternative configurations under the same weight budget.
+Recover a structurally pruned language model under a weight budget. Choose precision per decoder block using mutual information and Bayesian optimization, then validate every candidate after training fresh adapters.
 
 [Paper · Findings of NAACL 2025](https://aclanthology.org/2025.findings-naacl.240/) · [Method source](qpruner/core.py) · [Origin in TIDAL](https://github.com/changhaizhou98/tidal-ai/tree/9862c8a34197972ebc11b5e29feda035bfee7d9e/tidal/methods/qpruner) · [BibTeX](citation.bib)
 
@@ -13,16 +13,51 @@ Use Python 3.10 or newer in a fresh environment. After installation the example 
 ```bash
 git clone https://github.com/changhaizhou98/QPruner.git
 cd QPruner
-python -m pip install -e ".[hf,test]"
+python -m pip install -e ".[hf,method,test]"
 python examples/quantize.py
 python -m pytest -q
 ```
 
-The [example](examples/quantize.py) trains a small classifier on generated data and removes hidden channels. It uses separate splits for training, mutual information calibration, Bayesian search and testing. Each trial replaces the selected weights and computes validation cross-entropy. The final report includes the held-out error for both models.
+The [CPU example](examples/quantize.py) trains a five-block Llama model on generated sequences. It removes coupled MLP channels, measures mutual information, trains adapters for every candidate, selects on validation loss and runs the selected model on a separate test split. The code exercises the full procedure with small inputs.
 
-## Calibrate a pruned model
+## Paper method
 
-Set `MODEL_DIR` to a local Hugging Face causal language model. Put module names in `targets.txt`, one per line. Use a separate `calibration.txt` with one sample per line. Start with a small subset of layers and representative texts.
+Use [`search_qpruner`](qpruner/recovery.py) for [Algorithm 1](https://aclanthology.org/2025.findings-naacl.240.pdf). Start from a structurally pruned checkpoint. Section 3.1 permits different pruning algorithms. The included [`prune_gated_mlp`](qpruner/pruning.py) is a scoped implementation for gated MLPs. It groups each gate and up row with its matching down column. It sums first-order Taylor importance by default and accepts Hessian diagonals for Eq. 6. It leaves attention heads unchanged.
+
+```python
+from qpruner import search_qpruner
+
+
+def recover(pruned_model, calibration, training, validate):
+    return search_qpruner(
+        pruned_model,
+        calibration_batches=calibration,
+        train_batches=training,
+        evaluate=validate,
+        block_prefix="model.layers",
+        max_average_bits=5,
+        max_trials=16,
+        steps=100,
+        rank=8,
+        dropout=0.05,
+        learning_rate=3e-4,
+        accumulation=2,
+        seed=10,
+    )
+```
+
+Provide separate sequences of calibration and training microbatches on the model device. For causal LMs each batch contains `input_ids`, `attention_mask` and training `labels` with padding and unsupervised positions marked `-100`. The default loss uses the model's causal LM loss. `validate(model)` must score the supplied model on independent validation data and return one finite number, with larger values preferred. Use the test split only after selection.
+
+1. **Calibration.** Estimate Eq. 7 from the output vector of each block and the model's predicted class or token ID, both at the last valid position for sequence models. Discretize the vectors by deterministic clustering with up to `bins` centers. Class IDs are categorical. The estimator is sensitive to sample count and the number of bins.
+2. **Allocation.** Start at four bits and spend available bits on upgrades using MI gain per added bit. Count weight elements from the actual projections. Enforce both the supplied total or average bit limit and the paper's strict limit of fewer than 25% eight-bit blocks. For 32 blocks this allows seven upgrades. Use `name_filter` to restrict projections.
+3. **Recovery.** Use bitsandbytes groupwise NF4 and row-wise INT8. Initialize rank-8 adapters from the truncated SVD of the quantization residual (one LoftQ iteration). Each trial, including the initial one, uses fresh adapter weights, an independent optimizer and the same training order, seed and update count. The default dropout is 0.05 and the learning rate is 0.0003. Two microbatches of four give the paper's batch size of eight. Use sequences up to 256 tokens for that setting. CUDA uses paged AdamW with 32-bit optimizer state. CPU uses PyTorch AdamW.
+4. **Search.** Fit the Gaussian process after the initial evaluation and choose subsequent feasible allocations by maximum expected improvement. Small spaces are enumerated. Larger spaces use a seeded feasible pool. The GP guides evaluation only. `result.model` retains the trained model for the highest measured validation score, with ties favoring fewer weight bits. `result.search.evaluations` and `result.train_losses` align one-to-one.
+
+The clustering rule, GP kernel, example budgets and update counts are implementation choices. The budget charges the selected weights at their assigned bit widths. It excludes padding, quantization metadata, adapters, fixed layers, optimizer state and activations. The reference path reconstructs weights for dense multiplication and reuses untrained quantization and SVD templates, so the logical budget does not predict peak device memory.
+
+## Allocation utility
+
+The older `qpruner_compress` interface and CLI support separate per-linear planning with symmetric packed codes. Without an evaluator and refinement trials this produces a plan with a null score. It does not run the recovery procedure above.
 
 ```bash
 python -m qpruner --model-id "$MODEL_DIR" --local-files-only \
@@ -30,34 +65,6 @@ python -m qpruner --model-id "$MODEL_DIR" --local-files-only \
   --calibration-max-samples 128 --candidate-bits 4,8 \
   --max-average-bits 6 --output runs/plan
 ```
-
-The CLI writes a plan in `summary.json` with the selected bit widths and their cost. Use the Python interface to keep the transformed model in memory or to supply a validation callback.
-
-```python
-from qpruner import qpruner_compress
-
-
-def refine(pruned_model, calibration_batches, evaluate_config):
-    return qpruner_compress(
-        model=pruned_model,
-        calibration_batches=calibration_batches,
-        candidate_bits=(4, 8),
-        max_average_bits=6,
-        objective=evaluate_config,
-        refine_trials=8,
-        seed=10,
-        target_roles="modern",
-    )
-```
-
-The callback receives a mapping from module name to bit width. Apply that mapping to a fresh copy of the same model, perform any required recovery training and return a finite validation score. Larger scores are better. The [example](examples/quantize.py) uses negative cross-entropy. Without refinement, the reported score is null.
-
-## Implementation scope
-
-- Calibration uses a histogram estimate of mutual information in nats. For sequence logits, each sample contributes a mean activation and a predicted class at the last unmasked position. A custom `prediction_fn` can supply a different statistic. Small samples and the number of bins affect the estimate.
-- Search starts with a greedy allocation and uses expected improvement for optional refinement. It enumerates small search spaces and samples a bounded set of feasible candidates for larger ones.
-- The reference backend packs symmetric per-tensor codes using 2 to 8 bits. It differs from an NF4 or BitsAndBytes kernel. Adapter initialization and recovery fine-tuning are caller responsibilities.
-- The budget counts selected weight codes. Packed byte counts include final-byte padding per matrix. Neither quantity measures activation memory, allocator peaks, or the storage for scales, biases and optional inference caches.
 
 ## Provenance
 

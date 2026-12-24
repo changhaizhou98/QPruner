@@ -43,6 +43,22 @@ def _as_1d(values: np.ndarray) -> np.ndarray:
     return array.reshape(array.shape[0], -1).mean(axis=1)
 
 
+def empirical_mutual_information(x, y):
+    """Equation 7 in nats. IDs are categories, so relabeling them is immaterial."""
+    x = np.asarray(x).reshape(-1)
+    y = np.asarray(y).reshape(-1)
+    if not len(x) or len(x) != len(y):
+        raise ValueError("need equal nonempty arrays of categorical samples")
+    if not np.isfinite(x).all() or not np.isfinite(y).all():
+        raise ValueError("non-finite calibration data")
+    _, a, nx = np.unique(x, return_inverse=True, return_counts=True)
+    _, b, ny = np.unique(y, return_inverse=True, return_counts=True)
+    joint, nxy = np.unique(a.astype(np.int64) * len(ny) + b, return_counts=True)
+    i, j = divmod(joint, len(ny))
+    p = nxy / len(x)
+    return max(0.0, float(p @ np.log(nxy.astype(float) * len(x) / (nx[i] * ny[j]))))
+
+
 def discrete_mutual_information(x: np.ndarray, y: np.ndarray, *, bins: int = 16) -> float:
     """Estimate I(X;Y) after discretizing continuous activations."""
 
@@ -55,6 +71,11 @@ def discrete_mutual_information(x: np.ndarray, y: np.ndarray, *, bins: int = 16)
     if x_flat.shape[0] != y_flat.shape[0]:
         raise ValueError("x and y must have the same number of samples")
 
+    if np.asarray(y).ndim == 1 and np.issubdtype(np.asarray(y).dtype, np.integer):
+        codes = np.searchsorted(
+            np.histogram_bin_edges(x_flat, bins=bins)[1:-1], x_flat, side="right"
+        )
+        return empirical_mutual_information(codes, y)
     hist, _, _ = np.histogram2d(x_flat, y_flat, bins=bins)
     total = hist.sum()
     if total == 0:
@@ -147,6 +168,15 @@ def enumerate_bitwidth_configs(
     return configs
 
 
+def _check_limit(limit):
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise ValueError("max_8bit_layers must be a nonnegative integer")
+
+
+def _within_limit(config, limit):
+    return limit is None or sum(b == 8 for b in config.values()) <= limit
+
+
 def allocate_bitwidths(
     importances: Mapping[str, float],
     layer_sizes: Mapping[str, int],
@@ -154,6 +184,7 @@ def allocate_bitwidths(
     candidate_bits: Sequence[int] = (2, 4, 8),
     max_memory_bits: int | None = None,
     max_average_bits: float | None = None,
+    max_8bit_layers: int | None = None,
 ) -> BitwidthConfig:
     """Allocate mixed precision from MI/importance scores under a memory budget."""
 
@@ -169,17 +200,23 @@ def allocate_bitwidths(
     if any(not np.isfinite(v) or v < 0 for v in importances.values()):
         raise ValueError("importances must be finite and nonnegative")
     config = {name: bits[0] for name in importances}
+    _check_limit(max_8bit_layers)
+    if not _within_limit(config, max_8bit_layers):
+        raise ValueError("infeasible 8-bit layer limit")
     used = config_memory_bits(config, layer_sizes)
     if used > max_memory_bits:
         raise ValueError("lowest precision exceeds memory budget")
 
     while True:
+        high = sum(b == 8 for b in config.values())
         best: tuple[float, float, str, int, int] | None = None
         for name, current in config.items():
             index = bits.index(current)
             if index == len(bits) - 1:
                 continue
             next_bit = bits[index + 1]
+            if next_bit == 8 and max_8bit_layers is not None and high >= max_8bit_layers:
+                continue
             added = (next_bit - current) * layer_sizes[name]
             if used + added > max_memory_bits:
                 continue
@@ -248,6 +285,7 @@ def bayesian_refine_bitwidths(
     max_average_bits: float | None = None,
     max_trials: int = 16,
     init_config: BitwidthConfig | None = None,
+    max_8bit_layers: int | None = None,
     exploration: float = 0.01,
     seed: int | None = None,
 ) -> BitwidthSearchResult:
@@ -262,16 +300,25 @@ def bayesian_refine_bitwidths(
     budget = _memory_budget(
         layer_sizes, max_memory_bits=max_memory_bits, max_average_bits=max_average_bits
     )
+    _check_limit(max_8bit_layers)
+    if not np.isfinite(exploration) or exploration < 0:
+        raise ValueError("invalid exploration offset")
     rng = np.random.default_rng(seed)
     start = (
         dict(init_config)
         if init_config is not None
         else allocate_bitwidths(
-            importances, layer_sizes, candidate_bits=bits, max_memory_bits=budget
+            importances,
+            layer_sizes,
+            candidate_bits=bits,
+            max_memory_bits=budget,
+            max_8bit_layers=max_8bit_layers,
         )
     )
     if any(b not in bits for b in start.values()):
         raise ValueError("init_config must use the candidate bitwidths")
+    if not _within_limit(start, max_8bit_layers):
+        raise ValueError("init_config exceeds 8-bit layer limit")
     if config_memory_bits(start, layer_sizes) > budget:
         raise ValueError("init_config exceeds memory budget")
     if len(bits) ** len(names) <= 4096:
@@ -291,30 +338,40 @@ def bayesian_refine_bitwidths(
             for _ in range(limit * 6):
                 remaining = slack
                 draw = dict(minimum)
+                high = 0
                 for idx in rng.permutation(len(names)):
                     name = names[idx]
                     affordable = [b for b in bits if (b - bits[0]) * layer_sizes[name] <= remaining]
+                    if max_8bit_layers is not None and high >= max_8bit_layers:
+                        affordable = [b for b in affordable if b != 8]
                     draw[name] = affordable[int(rng.integers(len(affordable)))]
+                    high += int(draw[name] == 8)
                     remaining -= (draw[name] - bits[0]) * layer_sizes[name]
                 pool[tuple(draw[n] for n in names)] = draw
                 if len(pool) >= limit:
                     break
         candidates = list(pool.values())
-    unevaluated = [dict(candidate) for candidate in candidates]
+    unevaluated = [
+        dict(candidate) for candidate in candidates if _within_limit(candidate, max_8bit_layers)
+    ]
     evaluations: list[BitwidthEvaluation] = []
 
     while unevaluated and len(evaluations) < min(max_trials, len(candidates)):
         if not evaluations:
             config = unevaluated.pop(unevaluated.index(start))
-        elif len(evaluations) == 1:
-            config = unevaluated.pop(int(rng.integers(0, len(unevaluated))))
         else:
             train_x = np.vstack(
                 [_config_features(item.config, names, bits) for item in evaluations]
             )
             train_y = np.asarray([item.score for item in evaluations], dtype=np.float64)
             remaining_x = np.vstack([_config_features(item, names, bits) for item in unevaluated])
-            mu, sigma = _gp_scores(remaining_x, train_x, train_y)
+            # Algorithm 1 fits the GP immediately after the MI initialization.
+            # Centering makes the first acquisition independent of score offset.
+            offset = train_y.mean()
+            scale = train_y.std() if np.ptp(train_y) > 0 else 1.0
+            mu, sigma = _gp_scores(remaining_x, train_x, (train_y - offset) / scale)
+            mu = mu * scale + offset
+            sigma *= scale
             best_score = float(np.max(train_y))
             acquisition = np.array(
                 [
@@ -323,7 +380,7 @@ def bayesian_refine_bitwidths(
                 ]
             )
             best_value = float(np.max(acquisition))
-            ties = np.flatnonzero(np.isclose(acquisition, best_value))
+            ties = np.flatnonzero(acquisition == best_value)
             chosen = int(rng.choice(ties))
             config = unevaluated.pop(chosen)
 
@@ -334,7 +391,7 @@ def bayesian_refine_bitwidths(
             BitwidthEvaluation(dict(config), score, config_memory_bits(config, layer_sizes))
         )
 
-    best = max(evaluations, key=lambda item: item.score)
+    best = max(evaluations, key=lambda item: (item.score, -item.memory_bits))
     return BitwidthSearchResult(dict(best.config), best.score, best.memory_bits, tuple(evaluations))
 
 

@@ -1,81 +1,72 @@
-"""Quantize a small, structurally pruned classifier with generated data."""
+"""QPruner on a tiny Llama model and disjoint generated token sequences."""
 
 import json
 
 import torch
-from torch import nn
-from torch.nn.functional import cross_entropy
+from transformers import LlamaConfig, LlamaForCausalLM
 
-from qpruner import bayesian_refine_bitwidths, config_memory_bits
-from qpruner.layers import (
-    apply_mixed_precision_quantization,
-    collect_linear_layer_sizes,
-    collect_linear_mutual_information,
-)
+from qpruner import prune_gated_mlp, search_qpruner
+from qpruner.data import causal_lm_loss
 
 
 def main():
     torch.set_num_threads(1)
     torch.manual_seed(23)
-    x = torch.randn(640, 10)
-    y = (x @ torch.randn(10, 4)).argmax(-1)
-    train = slice(0, 320)
-    calibration = slice(320, 448)
-    validation = slice(448, 544)
-    test = slice(544, None)
-
-    dense = nn.Sequential(
-        nn.Linear(10, 16), nn.Tanh(), nn.Linear(16, 8), nn.Tanh(), nn.Linear(8, 4)
+    model = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=64,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=5,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            max_position_embeddings=64,
+            use_cache=False,
+            tie_word_embeddings=False,
+        )
     )
-    optimizer = torch.optim.Adam(dense.parameters(), lr=0.025)
-    for _ in range(65):
+    # Each example follows an arithmetic progression modulo the vocabulary.
+    start, step = torch.cartesian_prod(torch.arange(64), torch.arange(1, 9)).T
+    ids = (start[:, None] + step[:, None] * torch.arange(12)) % 64
+    ids = ids[torch.randperm(len(ids))]
+
+    def batch(rows):
+        return {"input_ids": rows, "labels": rows.clone()}
+
+    train, calibration, validation, test = ids.split([256, 128, 64, 64])
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.005)
+    for rows in train.split(8):
         optimizer.zero_grad(set_to_none=True)
-        loss = cross_entropy(dense(x[train]), y[train])
-        loss.backward()
+        causal_lm_loss(model, batch(rows)).backward()
         optimizer.step()
-
-    # Keep 12 of 16 hidden channels using the trained incoming weight norms.
-    pruned = nn.Sequential(
-        nn.Linear(10, 12), nn.Tanh(), nn.Linear(12, 8), nn.Tanh(), dense[4]
-    ).eval()
-    with torch.no_grad():
-        keep = dense[0].weight.norm(dim=1).topk(12).indices
-        pruned[0].weight.copy_(dense[0].weight[keep])
-        pruned[0].bias.copy_(dense[0].bias[keep])
-        pruned[2].weight.copy_(dense[2].weight[:, keep])
-        pruned[2].bias.copy_(dense[2].bias)
-    mi = collect_linear_mutual_information(pruned, [x[calibration]], bins=8)
-    sizes = collect_linear_layer_sizes(pruned)
-
-    @torch.no_grad()
-    def evaluate(config):
-        trial = apply_mixed_precision_quantization(pruned, config)
-        return -cross_entropy(trial(x[validation]), y[validation]).item()
-
-    search = bayesian_refine_bitwidths(
-        mi,
-        sizes,
-        candidate_bits=(4, 8),
-        max_average_bits=6,
-        objective=evaluate,
-        max_trials=4,
+    pruned = prune_gated_mlp(model, batch(calibration[:16]), keep=24)
+    result = search_qpruner(
+        pruned,
+        calibration_batches=[batch(rows) for rows in calibration.split(16)],
+        train_batches=[batch(rows) for rows in train.split(4)],
+        evaluate=lambda candidate: -causal_lm_loss(candidate, batch(validation)).item(),
+        steps=4,
+        max_trials=5,
+        max_average_bits=4.8,
         seed=10,
     )
-    selected = apply_mixed_precision_quantization(pruned, search.config)
-
     with torch.no_grad():
         report = {
-            "data": "synthetic_classification",
-            "split_sizes": {"train": 320, "calibration": 128, "validation": 96, "test": 96},
-            "mutual_information_nats": mi,
+            "data": "synthetic_token_sequences",
+            "split_sizes": {"train": 256, "calibration": 128, "validation": 64, "test": 64},
+            "mutual_information_nats": result.importances,
             "trials": [
-                {"bits": r.config, "validation_cross_entropy": -r.score} for r in search.evaluations
+                {
+                    "bits": r.config,
+                    "train_losses": losses,
+                    "validation_nll": -r.score,
+                    "code_bits": r.memory_bits,
+                }
+                for r, losses in zip(result.search.evaluations, result.train_losses, strict=True)
             ],
-            "selected_bits": search.config,
-            "code_bits": config_memory_bits(search.config, sizes),
-            "budget_bits": 6 * sum(sizes.values()),
-            "pruned_test_cross_entropy": cross_entropy(pruned(x[test]), y[test]).item(),
-            "quantized_test_cross_entropy": cross_entropy(selected(x[test]), y[test]).item(),
+            "selected_bits": result.search.config,
+            "pruned_test_nll": causal_lm_loss(pruned, batch(test)).item(),
+            "recovered_test_nll": causal_lm_loss(result.model, batch(test)).item(),
         }
     print(json.dumps(report, indent=2, allow_nan=False))
 
